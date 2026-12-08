@@ -143,3 +143,8 @@ export const manualIssue = handler(
   "Materials issued successfully.",
   201
 );
+
+export const inspectGRNItem = handler(
+  (req) => service.inspectGRNItem(req.validated.params.grnId, req.validated.params.itemId, req.validated.body, req.user._id),
+  "GRN item inspected successfully."
+);

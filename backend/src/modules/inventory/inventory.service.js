@@ -1002,3 +1002,118 @@ export async function manualIssue(items, remarks, actorId) {
     await session.endSession();
   }
 }
+
+// ── Per-item QC inspection ─────────────────────────────────────────────────────
+// Inspect a single GRN item, create its stock transaction immediately,
+// and auto-transition the GRN status when ALL items are processed.
+
+function makeTransactionNumberLocal() {
+  const date = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+  return `STK-${date}-${randomUUID().slice(0, 8).toUpperCase()}`;
+}
+
+export async function inspectGRNItem(grnId, itemId, { decision }, actorId) {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      const grn = await GoodsReceipt.findById(grnId).session(session);
+      if (!grn) throw new ApiError(404, "Goods Receipt Note not found.");
+
+      const allowedGRNStatuses = [GOODS_RECEIPT_STATUS.QUARANTINED, GOODS_RECEIPT_STATUS.UNDER_TESTING];
+      if (!allowedGRNStatuses.includes(grn.status)) {
+        throw new ApiError(409, `Cannot inspect item. GRN must be Quarantined or Under Testing. Current status: ${grn.status}`);
+      }
+
+      const item = grn.items.id(itemId);
+      if (!item) throw new ApiError(404, "Item not found in this GRN.");
+
+      if (item.qualityStatus !== "Pending Inspection" && item.qualityStatus !== "Under Testing") {
+        throw new ApiError(409, `Item "${item.materialName}" has already been inspected (status: ${item.qualityStatus}).`);
+      }
+
+      const validDecisions = ["Approved", "Rejected", "Under Testing"];
+      if (!validDecisions.includes(decision)) {
+        throw new ApiError(400, `Invalid decision. Must be one of: ${validDecisions.join(", ")}`);
+      }
+
+      // Map decision → item qualityStatus
+      const qualityStatusMap = {
+        "Approved":       "Accepted",
+        "Rejected":       "Rejected",
+        "Under Testing":  "Under Testing",
+      };
+      item.qualityStatus = qualityStatusMap[decision];
+      item.qcApprovedBy  = actorId;
+      item.qcApprovedAt  = new Date();
+
+      // Create a stock transaction immediately for Approved / Rejected items
+      if (decision === "Approved" || decision === "Rejected") {
+        const transactionType = decision === "Approved"
+          ? STOCK_TRANSACTION_TYPE.QC_ACCEPTANCE
+          : STOCK_TRANSACTION_TYPE.QC_REJECTION;
+        const stockBucket = decision === "Approved" ? "Usable" : "Rejected";
+
+        await StockTransaction.create([{
+          transactionNumber: makeTransactionNumberLocal(),
+          material:          item.material,
+          materialCode:      item.materialCode,
+          materialName:      item.materialName,
+          transactionType,
+          quantity:          item.receivedQty,
+          unit:              item.unit,
+          goodsReceipt:      grn._id,
+          goodsReceiptItemId: item._id,
+          batchNumber:       item.batchNumber || "",
+          stockBucket,
+          remarks:           `${decision === "Approved" ? "QC Accepted" : "QC Rejected"} — GRN ${grn.grnNumber}, item ${item.materialCode}`,
+          performedBy:       actorId,
+          transactionDate:   new Date(),
+          createdBy:         actorId,
+          updatedBy:         actorId,
+        }], { session });
+      }
+
+      // Check if ALL items are now processed (no longer "Pending Inspection")
+      const allProcessed = grn.items.every(
+        i => i.qualityStatus !== "Pending Inspection"
+      );
+
+      if (allProcessed) {
+        // All items done — determine final GRN status
+        const anyAccepted = grn.items.some(i => i.qualityStatus === "Accepted");
+        const anyRejected = grn.items.some(i => i.qualityStatus === "Rejected");
+        const anyUnderTesting = grn.items.some(i => i.qualityStatus === "Under Testing");
+
+        if (anyUnderTesting) {
+          // Some items still need lab testing — keep in Under Testing
+          grn.status = GOODS_RECEIPT_STATUS.UNDER_TESTING;
+        } else if (anyAccepted) {
+          // All processed, at least one accepted — generate approved sticker + mark Approved
+          grn.approvedSticker = await generateApprovedSticker(session);
+          grn.approvedAt = new Date();
+          grn.approvedBy = actorId;
+          grn.status = GOODS_RECEIPT_STATUS.APPROVED;
+        } else {
+          // All rejected
+          grn.status = GOODS_RECEIPT_STATUS.REJECTED;
+        }
+      } else {
+        // Still items pending — if any item was sent to lab, upgrade GRN to Under Testing
+        if (grn.status === GOODS_RECEIPT_STATUS.QUARANTINED && decision === "Under Testing") {
+          grn.status = GOODS_RECEIPT_STATUS.UNDER_TESTING;
+        }
+      }
+
+      await grn.save({ session });
+      result = { grnId: grn._id, itemId: item._id, decision, allProcessed, grnStatus: grn.status, approvedSticker: grn.approvedSticker || null };
+    });
+    return result;
+  } catch (error) {
+    if (session.inTransaction()) await session.abortTransaction();
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(500, `Failed to inspect GRN item: ${error.message}`);
+  } finally {
+    await session.endSession();
+  }
+}

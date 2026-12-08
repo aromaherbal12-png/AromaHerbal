@@ -161,6 +161,30 @@ router.patch(
   controller.updateGRNItemStatus
 );
 
+// Per-item inspection (Approved / Rejected / Under Testing) with immediate stock transaction
+router.patch(
+  "/goods-receipts/:grnId/items/:itemId/inspect",
+  canUpdateGRNItemStatus,
+  (req, res, next) => {
+    const grnIdValid  = /^[a-f\d]{24}$/i.test(req.params.grnId);
+    const itemIdValid = /^[a-f\d]{24}$/i.test(req.params.itemId);
+    const validDecisions = ["Approved", "Rejected", "Under Testing"];
+    const decisionValid = validDecisions.includes(req.body.decision);
+    if (!grnIdValid || !itemIdValid) {
+      return res.status(400).json({ success: false, message: "Invalid GRN ID or item ID" });
+    }
+    if (!decisionValid) {
+      return res.status(400).json({ success: false, message: `decision must be one of: ${validDecisions.join(", ")}` });
+    }
+    req.validated = {
+      params: { grnId: req.params.grnId, itemId: req.params.itemId },
+      body:   { decision: req.body.decision },
+    };
+    next();
+  },
+  controller.inspectGRNItem
+);
+
 // Stock
 router.get("/stock-balances", validate(stockBalanceQuerySchema), controller.getStockBalances);
 router.get("/stock-transactions", validate(stockTransactionQuerySchema), controller.listStockTransactions);
